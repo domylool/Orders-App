@@ -63,7 +63,11 @@ export function update(mutator, reason = 'update') {
 
 export function resetDemo() {
   state = buildSeed();
-  localStorage.setItem(KEY, JSON.stringify(state));
+  try {
+    localStorage.setItem(KEY, JSON.stringify(state));
+  } catch (e) {
+    console.warn('Persistenza non disponibile, stato solo in memoria', e);
+  }
   notify('reset');
 }
 
