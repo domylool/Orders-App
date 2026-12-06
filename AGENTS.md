@@ -71,6 +71,10 @@ node scripts/orders.mjs validate
 - La sincronizzazione GitHub (oggetto `Sync` in `index.html`) usa la Contents
   API su `data/orders.json`; il token sta solo nel `localStorage` del telefono.
   Non scrivere mai token o segreti nel repository.
+- Se telefono e GitHub sono cambiati entrambi, l'app unisce le due versioni con
+  `merge3` (in `orders-core.js`) partendo dall'ultima versione sincronizzata:
+  gli item si riconoscono da supplier + nome, quindi rinominare un item o
+  spostarlo di supplier equivale a eliminarlo e crearne uno nuovo.
 - Dopo una modifica al codice alza `CACHE` in `service-worker.js`.
 - Verifica: `node --check scripts/orders.mjs`, `node scripts/orders.mjs validate`.
 

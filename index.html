@@ -876,9 +876,13 @@
     }
 
     async function pushLocal(sha){
+      // fotografo i dati ADESSO: se l'utente modifica qualcosa mentre l'invio
+      // è in corso, quella modifica resta "da inviare" e parte al giro dopo
+      const text = Core.serialize(state);
+      const at = state.updatedAt;
       const body = {
         message: `Stock take dall'app – ${new Date().toLocaleString()}`,
-        content: b64enc(Core.serialize(state)),
+        content: b64enc(text),
         branch: cfg.branch
       };
       if (sha) body.sha = sha;
@@ -886,7 +890,8 @@
       if (!r.ok){ const e = new Error(await errText(r)); e.status = r.status; throw e; }
       const j = await r.json();
       cfg.lastSha = j.content.sha;
-      cfg.lastSyncedAt = state.updatedAt;
+      cfg.lastSyncedAt = at;
+      cfg.base = JSON.parse(text); // ultima versione comune, serve per unire le modifiche
       writeCfg();
     }
 
@@ -894,6 +899,7 @@
       applyData(remote.data);
       cfg.lastSha = remote.sha;
       cfg.lastSyncedAt = state.updatedAt;
+      cfg.base = Core.dataOnly(Core.normalizeData(remote.data));
       writeCfg();
       render();
       if (msg) toast(msg);
@@ -914,9 +920,19 @@
         } else if (direction === "pull"){
           takeRemote(remote, "Dati scaricati da GitHub");
         } else if (remoteChanged && localChanged){
-          // modificati entrambi: vince il più recente
-          if ((remote.data.updatedAt || "") > (state.updatedAt || "")) takeRemote(remote, "Tenuta la versione più recente (GitHub)");
-          else { await pushLocal(remote.sha); toast("Tenuta la versione più recente (telefono)"); }
+          // modificati entrambi (es. stock sul telefono + Copilot/Claude su GitHub):
+          // unisco item per item; solo sullo stesso campo dello stesso item vince il più recente
+          const remoteNewer = (remote.data.updatedAt || "") > (state.updatedAt || "");
+          const merged = Core.merge3(cfg.base, state, remote.data, remoteNewer);
+          if (Core.fingerprint(merged) === Core.fingerprint(Core.normalizeData(remote.data))){
+            takeRemote(remote, "Aggiornato da GitHub ✅");
+          } else {
+            merged.updatedAt = new Date().toISOString();
+            applyData(merged);
+            render();
+            await pushLocal(remote.sha);
+            toast("Unite le modifiche del telefono e di GitHub ✅");
+          }
         } else if (remoteChanged){
           takeRemote(remote, "Aggiornato da GitHub ✅");
         } else if (localChanged){
@@ -940,7 +956,7 @@
       if (!enabled()) return;
       setStatus("modifiche da inviare");
       clearTimeout(timer);
-      timer = setTimeout(() => syncNow(), 2500);
+      timer = setTimeout(() => { timer = null; syncNow(); }, 2500);
     }
 
     async function configure(){
@@ -956,7 +972,7 @@
       const [owner, name] = repo.split("/");
       const branch = clean(prompt("Branch:", cfg.branch)) || "main";
 
-      cfg = { ...cfg, token, owner, repo:name, branch, lastSha:null, lastSyncedAt:null };
+      cfg = { ...cfg, token, owner, repo:name, branch, lastSha:null, lastSyncedAt:null, base:null };
       writeCfg();
 
       const dir = prompt(
@@ -995,12 +1011,14 @@
     }
 
     function init(){
-      if (!enabled()) return;
-      syncNow();
+      // i listener servono anche se GitHub viene collegato dopo l'avvio
+      // (syncNow non fa nulla finché non c'è un token)
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") syncNow();
+        else if (timer){ clearTimeout(timer); timer = null; syncNow(); } // app chiusa: invio subito
       });
       window.addEventListener("online", () => syncNow());
+      syncNow();
     }
 
     return { init, menu, syncNow, schedulePush, label, enabled };

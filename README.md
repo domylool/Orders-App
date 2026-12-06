@@ -32,9 +32,12 @@ e quello che cambia l'AI arriva sul telefono.
 3. Alla prima sincronizzazione scegli `1` per caricare su GitHub i dati che hai
    già sul telefono.
 
-Da lì la sincronizzazione è automatica: invia le modifiche dopo ~2 secondi e
-scarica gli aggiornamenti quando riapri l'app. Se lo stesso dato è stato
-cambiato in entrambi i posti, vince la versione più recente.
+Da lì la sincronizzazione è automatica: invia le modifiche dopo ~2 secondi (o
+subito quando chiudi l'app) e scarica gli aggiornamenti quando riapri l'app.
+Se nel frattempo hai cambiato qualcosa sul telefono e l'AI ha cambiato
+qualcos'altro su GitHub, le modifiche vengono unite item per item; solo se è
+cambiato lo stesso campo dello stesso item in entrambi i posti vince la
+versione più recente.
 
 ## CLI
 
