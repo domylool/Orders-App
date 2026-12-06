@@ -1,5 +1,5 @@
 // Bump this version whenever you want to force refresh
-const CACHE = "orders-cache-v5";
+const CACHE = "orders-cache-v6";
 
 const ASSETS = [
   "./",

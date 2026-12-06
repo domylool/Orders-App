@@ -167,9 +167,70 @@
     return JSON.stringify(dataOnly(data), null, 2) + "\n";
   }
 
+  const ITEM_FIELDS = ["supplier", "category", "item", "unit", "price", "stock", "par", "note"];
+  function itemKey(it) { return `${clean(it.supplier).toLowerCase()}|${clean(it.item).toLowerCase()}`; }
+  function sameItem(a, b) { return ITEM_FIELDS.every(f => a[f] === b[f]); }
+
+  /**
+   * Unione a tre vie tra due versioni modificate in parallelo
+   * (es. telefono e Copilot/Claude tra una sincronizzazione e l'altra).
+   *   base   = ultima versione sincronizzata (punto di partenza comune, può mancare)
+   *   local  = versione del telefono
+   *   remote = versione su GitHub
+   * Le modifiche di entrambi i lati vengono tenute, item per item e campo per
+   * campo. Solo se lo STESSO campo dello STESSO item è cambiato da entrambe le
+   * parti vince `remoteWins ? remote : local`. Un item eliminato da una parte e
+   * modificato dall'altra viene tenuto (meglio un item in più che un dato perso).
+   */
+  function merge3(base, local, remote, remoteWins) {
+    const o = normalizeData(base || {}), l = normalizeData(local), r = normalizeData(remote);
+    const oMap = new Map(o.items.map(it => [itemKey(it), it]));
+    const lMap = new Map(l.items.map(it => [itemKey(it), it]));
+    const rMap = new Map(r.items.map(it => [itemKey(it), it]));
+    const hasBase = !!base;
+
+    const pick = (lv, rv, ov, known) => {
+      if (lv === rv) return lv;
+      if (known && lv === ov) return rv;   // cambiato solo su GitHub
+      if (known && rv === ov) return lv;   // cambiato solo sul telefono
+      return remoteWins ? rv : lv;         // cambiato da entrambi
+    };
+
+    const items = [];
+    const keys = uniq([...lMap.keys(), ...rMap.keys()]);
+    for (const k of keys) {
+      const li = lMap.get(k), ri = rMap.get(k), oi = oMap.get(k);
+      if (li && ri) {
+        const m = {};
+        for (const f of ITEM_FIELDS) m[f] = pick(li[f], ri[f], oi && oi[f], !!oi);
+        items.push(m);
+      } else {
+        const only = li || ri;
+        // presente da una parte sola: se c'era nella base e non è stato toccato,
+        // vuol dire che l'altra parte l'ha eliminato → lo elimino.
+        if (oi && sameItem(only, oi)) continue;
+        items.push(only);
+      }
+    }
+
+    const oSup = new Set(o.suppliers), lSup = new Set(l.suppliers), rSup = new Set(r.suppliers);
+    const suppliers = uniq([...l.suppliers, ...r.suppliers]).filter(s => {
+      if (lSup.has(s) && rSup.has(s)) return true;
+      return !(hasBase && oSup.has(s)); // aggiunto da una parte → tengo; eliminato dall'altra → tolgo
+    });
+
+    const currency = hasBase && l.currency === o.currency ? r.currency
+      : hasBase && r.currency === o.currency ? l.currency
+      : (remoteWins ? r.currency : l.currency);
+
+    // normalizeData rimette i supplier ancora usati da qualche item
+    return normalizeData({ currency, suppliers, items, updatedAt: null });
+  }
+
   return {
     DATA_VERSION, DEFAULT_CURRENCY,
     clean, nonNeg, normalizeItem, normalizeData, validateData,
-    calcToOrder, buildOrder, orderText, dataOnly, fingerprint, serialize
+    calcToOrder, buildOrder, orderText, dataOnly, fingerprint, serialize,
+    itemKey, merge3
   };
 });
