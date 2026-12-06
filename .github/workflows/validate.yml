@@ -1,0 +1,23 @@
+# Controlla che data/orders.json resti valido a ogni modifica
+# (fatta dall'app, da Copilot, da Claude o a mano).
+name: Valida dati ordini
+
+on:
+  push:
+    paths: [data/**, orders-core.js, scripts/**]
+  pull_request:
+    paths: [data/**, orders-core.js, scripts/**]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --check scripts/orders.mjs
+      - run: node scripts/orders.mjs validate
+      - run: node scripts/orders.mjs order

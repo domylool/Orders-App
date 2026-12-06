@@ -1,11 +1,12 @@
 // Bump this version whenever you want to force refresh
-const CACHE = "orders-cache-v4";
+const CACHE = "orders-cache-v5";
 
 const ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
-  "./service-worker.js"
+  "./service-worker.js",
+  "./orders-core.js"
 ];
 
 self.addEventListener("install", (event) => {
@@ -23,34 +24,28 @@ self.addEventListener("activate", (event) => {
   })());
 });
 
-// Network-first for HTML (so updates show), cache-first for others
+// Network-first per tutto (HTML, orders-core.js, data/orders.json): così le
+// modifiche fatte da Copilot/Claude o da un nuovo deploy arrivano subito.
+// Se sei offline uso la copia in cache.
 self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
   const isHtml = url.pathname.endsWith("/") || url.pathname.endsWith("/index.html");
-
-  if (isHtml) {
-    event.respondWith((async () => {
-      try {
-        const fresh = await fetch(event.request, { cache: "no-store" });
-        const cache = await caches.open(CACHE);
-        cache.put("./index.html", fresh.clone());
-        return fresh;
-      } catch (e) {
-        const cached = await caches.match("./index.html");
-        return cached || new Response("Offline", { status: 503 });
-      }
-    })());
-    return;
-  }
+  const key = isHtml ? "./index.html" : event.request;
 
   event.respondWith((async () => {
-    const cached = await caches.match(event.request);
-    if (cached) return cached;
-    const res = await fetch(event.request);
-    const cache = await caches.open(CACHE);
-    cache.put(event.request, res.clone());
-    return res;
+    try {
+      const fresh = await fetch(event.request, { cache: "no-store" });
+      if (fresh.ok) {
+        const cache = await caches.open(CACHE);
+        cache.put(key, fresh.clone());
+      }
+      return fresh;
+    } catch (e) {
+      const cached = await caches.match(key);
+      return cached || new Response("Offline", { status: 503 });
+    }
   })());
 });

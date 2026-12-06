@@ -710,13 +710,18 @@
 
 <div class="toast" id="toast">Copiato ✅</div>
 
+<script src="orders-core.js"></script>
 <script>
+  /*
+   * Dati: localStorage (offline) + sincronizzazione opzionale con data/orders.json
+   * su GitHub, così GitHub Copilot / Claude possono leggere e modificare gli ordini.
+   * Logica condivisa (calcoli, testo ordine, validazione) in orders-core.js.
+   */
   const STORAGE_KEY = "restaurant_orders_pro_v2_prices";
+  const SYNC_KEY = "orders_github_sync_v1";
+  const Core = window.OrdersCore;
 
-  // -------- valuta (modifica qui se vuoi) --------
-  const CURRENCY = "A$";
-
-  // ----------------- SEED -----------------
+  // ----------------- SEED (solo se data/orders.json non è raggiungibile) -----------------
   const seedItems = [
     { supplier:"Alepat Taylor", category:"Wine", item:"Fantini Calalenta Rosato", unit:"bt", price:0, stock:0, par:0, note:"" },
     { supplier:"Alepat Taylor", category:"Wine", item:"Il Vignaiolo Pinot Grigio", unit:"bt", price:0, stock:0, par:0, note:"" },
@@ -744,90 +749,262 @@
   const seedSuppliers = Array.from(new Set(seedItems.map(x => x.supplier))).sort((a,b)=>a.localeCompare(b));
 
   // ----------------- STATE -----------------
+  const defaultUi = () => ({ supplier:"ALL", onlyToOrder:false, search:"" });
   let state = {
+    updatedAt: null,
+    currency: Core.DEFAULT_CURRENCY,
     suppliers: [],
     items: [],
-    ui: { supplier:"ALL", onlyToOrder:false, search:"" }
+    ui: defaultUi()
   };
+  const cur = () => state.currency || Core.DEFAULT_CURRENCY;
 
   // ----------------- HELPERS -----------------
   const $ = (id) => document.getElementById(id);
 
   function uniq(arr){ return Array.from(new Set(arr)); }
-  function clean(s){ return (s||"").trim().replace(/\s+/g," "); }
-
-  function parseMoney(v){
-    const n = Number(String(v ?? "").replace(",", "."));
-    if (!Number.isFinite(n) || n < 0) return 0;
-    return n;
-  }
-
-  function calcToOrder(it){
-    const s = Number(it.stock)||0;
-    const p = Number(it.par)||0;
-    return Math.max(0, p - s);
-  }
+  const clean = Core.clean;
+  const parseMoney = (v) => Core.nonNeg(v);
+  const calcToOrder = Core.calcToOrder;
 
   function toast(msg){
     const t = $("toast");
     t.textContent = msg;
     t.classList.add("on");
     clearTimeout(toast._t);
-    toast._t = setTimeout(()=>t.classList.remove("on"), 1100);
+    toast._t = setTimeout(()=>t.classList.remove("on"), 1600);
   }
 
+  // Salva in locale. Se i DATI sono cambiati (non solo filtri/ricerca)
+  // aggiorna updatedAt e programma l'invio a GitHub.
+  let lastFp = null;
   function save(){
+    const fp = Core.fingerprint(state);
+    if (lastFp !== null && fp !== lastFp){
+      state.updatedAt = new Date().toISOString();
+      Sync.schedulePush();
+    }
+    lastFp = fp;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    const now = new Date();
-    $("savedHint").textContent = "Salvato automaticamente • " + now.toLocaleString();
+    $("savedHint").textContent = "Salvato automaticamente • " + new Date().toLocaleString();
   }
 
-  function migrate(parsed){
-    const out = {
-      suppliers: Array.isArray(parsed?.suppliers) ? parsed.suppliers : [],
-      items: Array.isArray(parsed?.items) ? parsed.items : [],
-      ui: parsed?.ui || { supplier:"ALL", onlyToOrder:false, search:"" }
-    };
-
-    if (!out.suppliers.length && out.items.length){
-      out.suppliers = uniq(out.items.map(x=>x.supplier)).map(clean).sort((a,b)=>a.localeCompare(b));
-    }
-
-    // include price
-    out.items = out.items.map(it => ({
-      supplier: clean(it.supplier),
-      category: clean(it.category || "Wine") || "Wine",
-      item: clean(it.item),
-      unit: clean(it.unit || "bt") || "bt",
-      price: Math.max(0, Number(it.price || 0) || 0),
-      stock: Number(it.stock)||0,
-      par: Number(it.par)||0,
-      note: it.note || ""
-    })).filter(it => it.supplier && it.item);
-
-    const missing = out.items.map(x=>x.supplier).filter(s => !out.suppliers.includes(s));
-    if (missing.length) out.suppliers = uniq([...out.suppliers, ...missing]).sort((a,b)=>a.localeCompare(b));
-
-    return out;
+  // Sostituisce i dati (es. arrivati da GitHub) mantenendo filtri e ricerca.
+  function applyData(raw){
+    const n = Core.normalizeData(raw);
+    state.updatedAt = n.updatedAt;
+    state.currency = n.currency;
+    state.suppliers = n.suppliers;
+    state.items = n.items;
+    if (state.ui.supplier !== "ALL" && !state.suppliers.includes(state.ui.supplier)) state.ui.supplier = "ALL";
+    lastFp = Core.fingerprint(state); // non è una modifica locale: niente push
+    save();
   }
 
-  function load(){
+  async function load(){
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw){
-      state.items = seedItems;
-      state.suppliers = seedSuppliers;
-      save();
-      return;
+    if (raw){
+      try{
+        const parsed = JSON.parse(raw);
+        state.ui = { ...defaultUi(), ...(parsed.ui || {}) };
+        applyData(parsed);
+        return;
+      }catch{}
     }
+    // primo avvio: prendo i dati dal file del repository
     try{
-      state = migrate(JSON.parse(raw));
-      save();
-    }catch{
-      state.items = seedItems;
-      state.suppliers = seedSuppliers;
-      save();
-    }
+      const r = await fetch("data/orders.json", { cache:"no-store" });
+      if (r.ok){ applyData(await r.json()); return; }
+    }catch{}
+    applyData({ items: seedItems.map(x => ({...x})) });
   }
+
+  // ----------------- SYNC GITHUB -----------------
+  const Sync = (() => {
+    const DEF = { owner:"domylool", repo:"Orders-App", branch:"main", path:"data/orders.json", token:"" };
+    let cfg = readCfg();
+    let timer = null, busy = false, again = false, status = "";
+
+    function readCfg(){
+      try{ return { ...DEF, ...JSON.parse(localStorage.getItem(SYNC_KEY) || "{}") }; }
+      catch{ return { ...DEF }; }
+    }
+    function writeCfg(){ localStorage.setItem(SYNC_KEY, JSON.stringify(cfg)); }
+    const enabled = () => !!cfg.token;
+
+    function setStatus(s){ status = s; renderMeta(); }
+    function label(){
+      if (!enabled()) return "";
+      return status ? ` · ☁︎ ${status}` : " · ☁︎ GitHub";
+    }
+
+    const b64enc = (str) => {
+      let bin = ""; new TextEncoder().encode(str).forEach(b => bin += String.fromCharCode(b));
+      return btoa(bin);
+    };
+    const b64dec = (b64) =>
+      new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g,"")), c => c.charCodeAt(0)));
+
+    function url(){
+      const path = cfg.path.split("/").map(encodeURIComponent).join("/");
+      return `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/${path}`;
+    }
+    function headers(json){
+      const h = { Authorization:`Bearer ${cfg.token}`, Accept:"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28" };
+      if (json) h["Content-Type"] = "application/json";
+      return h;
+    }
+    async function errText(r){
+      let m = ""; try{ m = (await r.json()).message || ""; }catch{}
+      if (r.status === 401) return "token non valido o scaduto";
+      if (r.status === 403) return "il token non ha il permesso Contents: Read and write" + (m ? ` (${m})` : "");
+      if (r.status === 404) return "repository o branch non trovato (controlla nome e permessi del token)";
+      return `HTTP ${r.status}${m ? " – " + m : ""}`;
+    }
+
+    async function fetchRemote(){
+      const r = await fetch(`${url()}?ref=${encodeURIComponent(cfg.branch)}`, { headers: headers(), cache:"no-store" });
+      if (r.status === 404){
+        // il file può non esistere ancora: distinguo da repo inesistente
+        const repo = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}`, { headers: headers(), cache:"no-store" });
+        if (!repo.ok) throw new Error(await errText(repo));
+        return { sha:null, data:null };
+      }
+      if (!r.ok) throw new Error(await errText(r));
+      const j = await r.json();
+      return { sha: j.sha, data: JSON.parse(b64dec(j.content)) };
+    }
+
+    async function pushLocal(sha){
+      const body = {
+        message: `Stock take dall'app – ${new Date().toLocaleString()}`,
+        content: b64enc(Core.serialize(state)),
+        branch: cfg.branch
+      };
+      if (sha) body.sha = sha;
+      const r = await fetch(url(), { method:"PUT", headers: headers(true), body: JSON.stringify(body) });
+      if (!r.ok){ const e = new Error(await errText(r)); e.status = r.status; throw e; }
+      const j = await r.json();
+      cfg.lastSha = j.content.sha;
+      cfg.lastSyncedAt = state.updatedAt;
+      writeCfg();
+    }
+
+    function takeRemote(remote, msg){
+      applyData(remote.data);
+      cfg.lastSha = remote.sha;
+      cfg.lastSyncedAt = state.updatedAt;
+      writeCfg();
+      render();
+      if (msg) toast(msg);
+    }
+
+    // direction: undefined = automatico, "push" = telefono → GitHub, "pull" = GitHub → telefono
+    async function syncNow(direction, retried){
+      if (!enabled()) return false;
+      if (busy){ again = true; return false; }
+      busy = true; setStatus("sincronizzo…");
+      try{
+        const remote = await fetchRemote();
+        const localChanged = !!state.updatedAt && state.updatedAt !== cfg.lastSyncedAt;
+        const remoteChanged = remote.sha !== cfg.lastSha;
+
+        if (direction === "push" || !remote.data){
+          await pushLocal(remote.sha);
+        } else if (direction === "pull"){
+          takeRemote(remote, "Dati scaricati da GitHub");
+        } else if (remoteChanged && localChanged){
+          // modificati entrambi: vince il più recente
+          if ((remote.data.updatedAt || "") > (state.updatedAt || "")) takeRemote(remote, "Tenuta la versione più recente (GitHub)");
+          else { await pushLocal(remote.sha); toast("Tenuta la versione più recente (telefono)"); }
+        } else if (remoteChanged){
+          takeRemote(remote, "Aggiornato da GitHub ✅");
+        } else if (localChanged){
+          await pushLocal(remote.sha);
+        }
+        setStatus("sincronizzato");
+        return true;
+      }catch(e){
+        console.warn("Sync GitHub:", e);
+        if (e.status === 409 && !retried){ busy = false; return syncNow(direction, true); }
+        setStatus("errore sync");
+        toast("Sync GitHub: " + e.message);
+        return false;
+      }finally{
+        busy = false;
+        if (again){ again = false; setTimeout(() => syncNow(), 300); }
+      }
+    }
+
+    function schedulePush(){
+      if (!enabled()) return;
+      setStatus("modifiche da inviare");
+      clearTimeout(timer);
+      timer = setTimeout(() => syncNow(), 2500);
+    }
+
+    async function configure(){
+      const token = clean(prompt(
+        "Collega l'app a GitHub (per Copilot / Claude)\n\n" +
+        "Incolla un token GitHub fine-grained con accesso SOLO al repository " +
+        `${cfg.owner}/${cfg.repo} e permesso "Contents: Read and write".\n\n` +
+        "Il token resta salvato solo su questo dispositivo.", ""
+      ));
+      if (!token) return;
+      const repo = clean(prompt("Repository (proprietario/nome):", `${cfg.owner}/${cfg.repo}`));
+      if (!repo || !repo.includes("/")) return;
+      const [owner, name] = repo.split("/");
+      const branch = clean(prompt("Branch:", cfg.branch)) || "main";
+
+      cfg = { ...cfg, token, owner, repo:name, branch, lastSha:null, lastSyncedAt:null };
+      writeCfg();
+
+      const dir = prompt(
+        "Prima sincronizzazione — quali dati tengo?\n\n" +
+        "1 = Quelli di QUESTO dispositivo (li carico su GitHub) — consigliato se usi già l'app qui\n" +
+        "2 = Quelli su GitHub (sostituiscono quelli di questo dispositivo)\n\nScrivi 1 o 2", "1"
+      );
+      if (dir === null){ toast("Collegato. Sincronizzazione manuale dal menu."); setStatus(""); return; }
+      if (dir.trim() === "1" && !state.updatedAt){ state.updatedAt = new Date().toISOString(); save(); }
+      const ok = await syncNow(dir.trim() === "2" ? "pull" : "push");
+      if (ok) toast("Collegato a GitHub ✅");
+    }
+
+    async function menu(){
+      if (!enabled()) return configure();
+      const c = prompt(
+        `Sync GitHub — ${cfg.owner}/${cfg.repo} (${cfg.branch})\n` +
+        `Stato: ${status || "—"}\n\n` +
+        "1 = Sincronizza ora\n" +
+        "2 = Carica i dati di questo dispositivo su GitHub (sovrascrive)\n" +
+        "3 = Scarica i dati da GitHub (sovrascrive questo dispositivo)\n" +
+        "4 = Cambia token / repository\n" +
+        "5 = Scollega\n\nScrivi 1-5"
+      );
+      switch((c||"").trim()){
+        case "1": if (await syncNow()) toast("Sincronizzato ✅"); break;
+        case "2": if (confirm("Sovrascrivere i dati su GitHub con quelli di questo dispositivo?")){ if (!state.updatedAt){ state.updatedAt = new Date().toISOString(); save(); } if (await syncNow("push")) toast("Caricato su GitHub ✅"); } break;
+        case "3": if (confirm("Sostituire i dati di questo dispositivo con quelli di GitHub?")) await syncNow("pull"); break;
+        case "4": await configure(); break;
+        case "5":
+          if (confirm("Scollegare GitHub? I dati restano su questo dispositivo.")){
+            cfg = { ...DEF }; writeCfg(); setStatus(""); toast("GitHub scollegato");
+          }
+          break;
+      }
+    }
+
+    function init(){
+      if (!enabled()) return;
+      syncNow();
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") syncNow();
+      });
+      window.addEventListener("online", () => syncNow());
+    }
+
+    return { init, menu, syncNow, schedulePush, label, enabled };
+  })();
 
   // ----------------- FILTERS -----------------
   function passes(it){
@@ -890,7 +1067,7 @@
     const toOrder = visible.filter(it => calcToOrder(it) > 0).length;
     $("sectionTitle").textContent = "Items";
     $("sectionMeta").textContent = `${visible.length} visibili • ${toOrder} da ordinare`;
-    $("subtitle").textContent = state.ui.supplier === "ALL" ? "Tutti i supplier" : `Supplier: ${state.ui.supplier}`;
+    $("subtitle").textContent = (state.ui.supplier === "ALL" ? "Tutti i supplier" : `Supplier: ${state.ui.supplier}`) + Sync.label();
   }
 
   function renderList(){
@@ -912,7 +1089,7 @@
         ? `<div class="pill todo">Da ordinare: <b>${toOrder}</b> ${escapeHtml(it.unit)}</div>`
         : `<div class="pill ok">OK</div>`;
 
-      const priceTxt = `${CURRENCY}${Number(it.price || 0).toFixed(2)}`;
+      const priceTxt = `${cur()}${Number(it.price || 0).toFixed(2)}`;
 
       return `
         <div class="itemCard" data-i="${idx}">
@@ -1125,52 +1302,9 @@
     $("sheet").classList.remove("on");
   }
 
-  // order with totals per supplier + grand total
+  // order with totals per supplier + grand total (logica in orders-core.js)
   function generateOrderText(){
-    const rows = state.items
-      .map(it => {
-        const qty = calcToOrder(it);
-        if (qty <= 0) return null;
-        const price = Math.max(0, Number(it.price||0) || 0);
-        const lineTotal = qty * price;
-        return { ...it, qty, price, lineTotal };
-      })
-      .filter(Boolean)
-      .sort((a,b)=>(a.supplier+a.item).localeCompare(b.supplier+b.item));
-
-    if (!rows.length){
-      $("orderText").value = "Niente da ordinare ✅";
-      return;
-    }
-
-    const bySupplier = new Map();
-    for (const r of rows){
-      if (!bySupplier.has(r.supplier)) bySupplier.set(r.supplier, []);
-      bySupplier.get(r.supplier).push(r);
-    }
-
-    let grandTotal = 0;
-    let out = "";
-
-    for (const [supplier, arr] of bySupplier.entries()){
-      let supplierTotal = 0;
-
-      out += `${supplier}\n`;
-      for (const r of arr){
-        supplierTotal += r.lineTotal;
-
-        const priceTxt = `${CURRENCY}${(r.price || 0).toFixed(2)}`;
-        const lineTxt = (r.price > 0) ? ` = ${CURRENCY}${r.lineTotal.toFixed(2)}` : "";
-
-        out += `- ${r.item}: ${r.qty} ${r.unit} x ${priceTxt}${lineTxt}${r.note ? ` (${r.note})` : ""}\n`;
-      }
-
-      grandTotal += supplierTotal;
-      out += `Totale ${supplier}: ${CURRENCY}${supplierTotal.toFixed(2)}\n\n`;
-    }
-
-    out += `TOTALE GENERALE: ${CURRENCY}${grandTotal.toFixed(2)}`;
-    $("orderText").value = out.trim();
+    $("orderText").value = Core.orderText(state);
   }
 
   async function copyOrder(){
@@ -1286,7 +1420,7 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "orders-backup.json";
+    a.download = `orders-backup-${new Date().toISOString().slice(0,10)}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1297,7 +1431,9 @@
   function resetAll(){
     const ok = confirm("Reset totale: ripristino lista iniziale e cancello modifiche. Sicuro?");
     if (!ok) return;
-    state = { suppliers: seedSuppliers, items: seedItems, ui: { supplier:"ALL", onlyToOrder:false, search:"" } };
+    state.suppliers = seedSuppliers.slice();
+    state.items = seedItems.map(x => ({...x}));
+    state.ui = defaultUi();
     save();
     render();
     $("orderText").value = "";
@@ -1312,8 +1448,9 @@
       "3 = Elimina supplier\n" +
       "4 = + Item\n" +
       "5 = Export backup (JSON)\n" +
-      "6 = Reset dati\n\n" +
-      "Scrivi 1-6"
+      "6 = Reset dati\n" +
+      "7 = Sync GitHub (Copilot / Claude)\n\n" +
+      "Scrivi 1-7"
     );
     if (!choice) return;
     switch(choice.trim()){
@@ -1323,6 +1460,7 @@
       case "4": addItemFlow(); break;
       case "5": exportBackup(); break;
       case "6": resetAll(); break;
+      case "7": Sync.menu(); break;
       default: alert("Scelta non valida.");
     }
   }
@@ -1347,8 +1485,10 @@
   }
 
   // ----------------- INIT -----------------
-  load();
+  (async () => {
+  await load();
   render();
+  Sync.init();
 
   // Search
   $("search").value = state.ui.search || "";
@@ -1392,6 +1532,7 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("service-worker.js").catch(()=>{});
   }
+  })();
 </script>
 </body>
 </html>
